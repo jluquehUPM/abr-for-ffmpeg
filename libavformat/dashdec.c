@@ -28,6 +28,7 @@
 #include "libavutil/parseutils.h"
 #include "internal.h"
 #include "avio_internal.h"
+#include "abr.h"
 #include "dash.h"
 #include "demux.h"
 #include "url.h"
@@ -118,6 +119,7 @@ struct representation {
     uint32_t init_sec_buf_read_offset;
     int64_t cur_timestamp;
     int is_restart_needed;
+    int64_t abr_t1_us;     /* ABR: fragment open timestamp (µs); 0 until first open */
 };
 
 typedef struct DASHContext {
@@ -159,6 +161,12 @@ typedef struct DASHContext {
     int is_init_section_common_video;
     int is_init_section_common_audio;
     int is_init_section_common_subtitle;
+
+    /* ABR */
+    int         abr_enabled;
+    int64_t     abr_bitrate;
+    int         abr_stream_index;
+    ABRContext *abr_ctx;
 
 } DASHContext;
 
@@ -1808,6 +1816,9 @@ restart:
             v->cur_seq_no++;
             goto restart;
         }
+        if (c->abr_ctx && v->assoc_stream &&
+            v->assoc_stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
+            v->abr_t1_us = av_gettime_relative();
     }
 
     if (v->init_sec_buf_read_offset < v->init_sec_data_len) {
@@ -2134,6 +2145,33 @@ static int dash_read_header(AVFormatContext *s)
         move_metadata(rep->assoc_stream, "language", &rep->lang);
     }
 
+    /* ABR: initialise exported fields so they report -1 when ABR is disabled.
+     * av_opt_set_defaults() skips READONLY options, leaving them at zero. */
+    c->abr_bitrate      = -1;
+    c->abr_stream_index = -1;
+
+    if (c->abr_enabled && c->n_videos > 0) {
+        int64_t *bitrates = av_malloc_array(c->n_videos, sizeof(*bitrates));
+        if (!bitrates)
+            return AVERROR(ENOMEM);
+        for (i = 0; i < c->n_videos; i++)
+            bitrates[i] = c->videos[i]->bandwidth;
+        c->abr_ctx = abr_alloc(&abr_ewma, bitrates, c->n_videos);
+        av_freep(&bitrates);
+        if (!c->abr_ctx) {
+            av_log(s, AV_LOG_WARNING, "ABR: no valid video representations found, disabling\n");
+        } else {
+            int init_idx = c->abr_ctx->current_idx;
+            for (i = 0; i < c->n_videos; i++)
+                c->videos[i]->assoc_stream->discard =
+                    (i == init_idx) ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+            for (i = 1; i < c->n_audios; i++)
+                c->audios[i]->assoc_stream->discard = AVDISCARD_ALL;
+            c->abr_bitrate      = c->videos[init_idx]->bandwidth;
+            c->abr_stream_index = c->videos[init_idx]->stream_index;
+        }
+    }
+
     return 0;
 }
 
@@ -2215,10 +2253,25 @@ static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
             return 0;
         }
         if (cur->is_restart_needed) {
+            int64_t abr_bytes = cur->cur_seg_offset;
             cur->cur_seg_offset = 0;
             cur->init_sec_buf_read_offset = 0;
             cur->is_restart_needed = 0;
             ff_format_io_close(cur->parent, &cur->input);
+            if (c->abr_ctx && cur->assoc_stream &&
+                cur->assoc_stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+                int64_t t2  = av_gettime_relative();
+                int new_idx;
+                abr_update(c->abr_ctx, abr_bytes, cur->abr_t1_us, t2);
+                new_idx = abr_select(c->abr_ctx);
+                if (new_idx != c->abr_ctx->current_idx) {
+                    c->videos[c->abr_ctx->current_idx]->assoc_stream->discard = AVDISCARD_ALL;
+                    c->videos[new_idx]->assoc_stream->discard                  = AVDISCARD_DEFAULT;
+                    c->abr_ctx->current_idx = new_idx;
+                }
+                c->abr_bitrate      = c->videos[c->abr_ctx->current_idx]->bandwidth;
+                c->abr_stream_index = c->videos[c->abr_ctx->current_idx]->stream_index;
+            }
             ret = reopen_demux_for_component(s, cur);
         }
     }
@@ -2228,6 +2281,7 @@ static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
 static int dash_close(AVFormatContext *s)
 {
     DASHContext *c = s->priv_data;
+    abr_free(&c->abr_ctx);
     free_audio_list(c);
     free_video_list(c);
     free_subtitle_list(c);
@@ -2355,6 +2409,18 @@ static const AVOption dash_options[] = {
         {.str = "aac,m4a,m4s,m4v,mov,mp4,webm,ts"},
         INT_MIN, INT_MAX, FLAGS},
     { "cenc_decryption_key", "Media decryption key (hex)", OFFSET(cenc_decryption_key), AV_OPT_TYPE_STRING, {.str = NULL}, INT_MIN, INT_MAX, .flags = FLAGS },
+    {"abr", "enable adaptive bitrate streaming",
+     OFFSET(abr_enabled), AV_OPT_TYPE_BOOL,
+     {.i64 = 0}, 0, 1,
+     FLAGS},
+    {"abr_bitrate", "bitrate of the currently selected ABR variant (bits/s)",
+     OFFSET(abr_bitrate), AV_OPT_TYPE_INT64,
+     {.i64 = -1}, -1, INT64_MAX,
+     AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY},
+    {"abr_stream_index", "index of the currently selected ABR video stream in s->streams[]",
+     OFFSET(abr_stream_index), AV_OPT_TYPE_INT,
+     {.i64 = -1}, -1, INT_MAX,
+     AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY},
     {NULL}
 };
 
