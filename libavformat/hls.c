@@ -47,6 +47,7 @@
 #include "url.h"
 
 #include "hls_sample_encryption.h"
+#include "abr.h"
 
 #define INITIAL_BUFFER_SIZE 32768
 
@@ -173,6 +174,9 @@ struct playlist {
      * playlist, if any. */
     int n_init_sections;
     struct segment **init_sections;
+
+    /* ABR: timestamp de inicio de descarga del segmento activo (µs) */
+    int64_t abr_t1_us;
 };
 
 /*
@@ -232,6 +236,11 @@ typedef struct HLSContext {
     int seg_max_retry;
     AVIOContext *playlist_pb;
     HLSCryptoContext  crypto_ctx;
+    /* ABR — campos añadidos; ignorados cuando abr_enabled = 0 */
+    int         abr_enabled;
+    int64_t     abr_bitrate;
+    int         abr_program_index;
+    ABRContext *abr_ctx;
 } HLSContext;
 
 static void free_segment_dynarray(struct segment **segments, int n_segments)
@@ -1639,6 +1648,8 @@ reload:
         }
         segment_retries = 0;
         just_opened = 1;
+        if (c->abr_ctx)
+            v->abr_t1_us = av_gettime_relative();
     }
 
     if (c->http_multiple == -1) {
@@ -1683,6 +1694,27 @@ reload:
         }
 
         return ret;
+    }
+    /* ABR: T2 — fin del segmento; actualizar estimador y seleccionar variante */
+    if (c->abr_ctx) {
+        int64_t t2      = av_gettime_relative();
+        int64_t bytes   = v->cur_seg_offset;
+        int     new_idx;
+
+        abr_update(c->abr_ctx, bytes, v->abr_t1_us, t2);
+        new_idx = abr_select(c->abr_ctx);
+
+        if (new_idx != c->abr_ctx->current_idx) {
+            if (v->input_next) {
+                ff_format_io_close(v->parent, &v->input_next);
+                v->input_next_requested = 0;
+            }
+            v->parent->programs[c->abr_ctx->current_idx]->discard = AVDISCARD_ALL;
+            v->parent->programs[new_idx]->discard                  = AVDISCARD_DEFAULT;
+            c->abr_ctx->current_idx                                = new_idx;
+        }
+        c->abr_bitrate       = c->variants[c->abr_ctx->current_idx]->bandwidth;
+        c->abr_program_index = c->abr_ctx->current_idx;
     }
     if (c->http_persistent &&
         seg->key_type == KEY_NONE && av_strstart(seg->url, "http", NULL)) {
@@ -1977,6 +2009,7 @@ static int hls_close(AVFormatContext *s)
 
     av_dict_free(&c->avio_opts);
     ff_format_io_close(c->ctx, &c->playlist_pb);
+    abr_free(&c->abr_ctx);
 
     return 0;
 }
@@ -2062,6 +2095,32 @@ static int hls_read_header(AVFormatContext *s)
         if (!program)
             return AVERROR(ENOMEM);
         av_dict_set_int(&program->metadata, "variant_bitrate", v->bandwidth, 0);
+    }
+
+    /* ABR: initialise exported fields so they report -1 when ABR is disabled.
+     * av_opt_set_defaults() skips READONLY options, leaving them at zero. */
+    c->abr_bitrate       = -1;
+    c->abr_program_index = -1;
+
+    if (c->abr_enabled) {
+        int64_t *bitrates = av_malloc_array(c->n_variants, sizeof(*bitrates));
+        if (!bitrates)
+            return AVERROR(ENOMEM);
+        for (i = 0; i < c->n_variants; i++)
+            bitrates[i] = c->variants[i]->bandwidth;
+        c->abr_ctx = abr_alloc(&abr_ewma, bitrates, c->n_variants);
+        av_freep(&bitrates);
+        if (!c->abr_ctx) {
+            av_log(s, AV_LOG_WARNING,
+                   "ABR: no valid variants found, disabling\n");
+        } else {
+            int init_idx = c->abr_ctx->current_idx;
+            for (i = 0; i < c->n_variants; i++)
+                s->programs[i]->discard =
+                    (i == init_idx) ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+            c->abr_bitrate      = c->variants[init_idx]->bandwidth;
+            c->abr_program_index = init_idx;
+        }
     }
 
     /* Select the starting segments */
@@ -2664,6 +2723,18 @@ static const AVOption hls_options[] = {
         OFFSET(seg_format_opts), AV_OPT_TYPE_DICT, {.str = NULL}, 0, 0, FLAGS},
     {"seg_max_retry", "Maximum number of times to reload a segment on error.",
      OFFSET(seg_max_retry), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, FLAGS},
+    {"abr", "enable adaptive bitrate streaming",
+     OFFSET(abr_enabled), AV_OPT_TYPE_BOOL,
+     {.i64 = 0}, 0, 1,
+     FLAGS},
+    {"abr_bitrate", "bitrate of the currently selected ABR variant (bits/s)",
+     OFFSET(abr_bitrate), AV_OPT_TYPE_INT64,
+     {.i64 = -1}, -1, INT64_MAX,
+     AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY},
+    {"abr_program_index", "index of the currently selected ABR program in s->programs[]",
+     OFFSET(abr_program_index), AV_OPT_TYPE_INT,
+     {.i64 = -1}, -1, INT_MAX,
+     AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY},
     {NULL}
 };
 
