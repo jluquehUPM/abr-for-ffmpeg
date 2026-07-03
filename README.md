@@ -70,7 +70,7 @@ On Ubuntu/Debian-based systems:
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential pkg-config git nasm yasm libssl-dev libxml2-dev
+sudo apt install -y build-essential pkg-config git nasm yasm libssl-dev libxml2-dev zlib1g-dev
 ```
 
 ### 2. Configure FFmpeg

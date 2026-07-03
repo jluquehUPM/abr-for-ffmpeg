@@ -17,8 +17,7 @@ LIBS    := $(FFMPEG_ROOT)/libavformat/libavformat.a   \
            $(FFMPEG_ROOT)/libavutil/libavutil.a
 
 LDFLAGS := -pthread -lm -latomic -lz -lssl -lcrypto \
-           -lxml2 \
-           -lva -lva-drm -lva-x11 -lvdpau -lX11 -ldrm
+           -lxml2
 
 abr_test: abr_test.c $(LIBS)
 	$(CC) $(CFLAGS) -o $@ $< $(LIBS) $(LDFLAGS)
